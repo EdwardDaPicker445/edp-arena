@@ -1,6 +1,7 @@
 /*
  * EDP Arena FPS - multiplayer server (no npm packages needed, Node 16+).
  *
+ *   node server.js            -> http://localhost:3000   (PORT=8080 node server.js to change)
  *
  * Serves index.html and /sounds/ from this folder, and a WebSocket endpoint at /ws.
  * The server owns HP, kills, deaths, respawns and the match score; clients send their
@@ -14,18 +15,6 @@
  *  - a client that stops reading (frozen tab, dead Wi-Fi) is cut off once its queue passes HARD_BACKLOG, instead of
  *    growing server memory until garbage collection stalls everyone
  *  - static files are served from memory (re-read only when they change on disk) with ETag / 304
- *
- * LAG FIXES (v2):
- *  - per-client rate limit (token bucket): one spammy/buggy client can no longer flood the whole room
- *  - after joining, a client may only send frames up to MAX_NET (before: any client could send 12 MB frames forever)
- *  - the custom-map part of the welcome is stored as a Buffer and written to each joiner with NO copy (before: a fresh
- *    multi-MB string + Buffer was built for every join, blocking the event loop for everyone)
- *  - HARD_BACKLOG no longer kills a slow client that is still downloading the map
- *  - snapshots run at 20 Hz (clients only send at ~20 Hz, the extra 10 Hz were duplicates) and are skipped when nothing moved
- *  - relayed packet types that a client sends faster than 6/s are auto-treated as "volatile" (droppable when the receiver lags),
- *    so you no longer depend on guessing the right names in VOLATILE
- *  - sockets that never send 'join' are closed after 30 s; uncaught errors no longer crash the process
- *  - event-loop lag watchdog: logs "[lag] ..." when the server itself stalls, so you can tell server lag from network lag
  */
 'use strict';
 const http = require('http');
@@ -34,8 +23,9 @@ const path = require('path');
 const crypto = require('crypto');
 
 const PORT = +process.env.PORT || 3000;
+const STARTED_AT = Date.now();   // shown by /status (admin panel uptime)
 const ROOT = __dirname;
-const GOAL = 15, MAX_PLAYERS = 8, TICK_MS = 50, RESTART_MS = 10000, PROTECT_MS = 2000, MIN_DEAD_MS = 2000;
+const GOAL = 15, MAX_PLAYERS = 8, TICK_MS = 33, RESTART_MS = 10000, PROTECT_MS = 2000, MIN_DEAD_MS = 2000;
 const DMG_BODY = 25, DMG_HEAD = 60;
 const MAX_MSG = 12 * 1024 * 1024;   // custom maps are sent as one message
 const MAX_NET = 256 * 1024;         // largest relayed game packet
@@ -44,9 +34,6 @@ const HARD_BACKLOG = 8 * 1024 * 1024;   // a client this far behind has stopped 
 /* Fast-changing relayed packets (positions etc). If a receiver is backlogged these are dropped instead of queued,
    because a late position is worse than a missing one (it causes the rubber-band / teleport).
    Adjust the names to whatever your client puts in d.t when it sends movement. */
-const RATE_PER_SEC = 120, RATE_BURST = 240, RATE_STRIKES = 1500;   // messages/s allowed per client (normal play is ~25-40/s); a client that keeps blowing past it is dropped
-const JOIN_TIMEOUT_MS = 30000;      // a socket that never joins is closed
-const AUTO_VOLATILE_PER_SEC = 6;    // a relayed packet type sent faster than this is treated as volatile
 const VOLATILE = new Set(['pos', 'state', 'move', 'p', 's', 'snap', 'look', 'anim']);
 
 /* ---------------- static files (cached in memory, re-read when the file changes) ---------------- */
@@ -81,6 +68,13 @@ const server = http.createServer((req, res) => {
   try { p = decodeURIComponent((req.url || '/').split('?')[0]); } catch (e) { res.writeHead(400); return res.end('Bad request'); }   // a malformed %-escape used to throw
   if (p === '/') p = '/index.html';
   if (p === '/health') { res.writeHead(200, {'Content-Type': 'text/plain', 'Cache-Control': 'no-store'}); return res.end('ok'); }   // for uptime pingers (keeps Render awake)
+  if (p === '/status') {   // for the admin panel's Server status box: how long this server has been up and who is on it (no player names)
+    let players = 0, activeRooms = 0;
+    for (const r of rooms.values()) { if (r.players.size) { activeRooms++; players += r.players.size; } }
+    res.writeHead(200, {'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*'});
+    return res.end(JSON.stringify({ok: true, started_at: new Date(STARTED_AT).toISOString(), uptime_s: Math.round(process.uptime()),
+      players, rooms: activeRooms, node: process.version, memory_mb: Math.round(process.memoryUsage().rss / 1048576)}));
+  }
   const okPath = p === '/index.html' || p.startsWith('/sounds/');
   const file = path.normalize(path.join(ROOT, p));
   if (!okPath || !file.startsWith(ROOT + path.sep)) { res.writeHead(404); return res.end('Not found'); }
@@ -102,17 +96,7 @@ function encodeFrame(op, data) {
   if (isStr) buf.write(data, hl, 'utf8'); else data.copy(buf, hl);
   return buf;
 }
-function frameHeader(op, n) {
-  const hl = n < 126 ? 2 : n < 65536 ? 4 : 10;
-  const h = Buffer.allocUnsafe(hl);
-  h[0] = 0x80 | op;
-  if (n < 126) h[1] = n;
-  else if (n < 65536) { h[1] = 126; h.writeUInt16BE(n, 2); }
-  else { h[1] = 127; h.writeBigUInt64BE(BigInt(n), 2); }
-  return h;
-}
 const textFrame = str => encodeFrame(0x1, str);
-const NULL_BUF = Buffer.from('null');
 /** XOR-unmask in place, 4 bytes at a time (the per-byte loop was the slow part for big map messages). */
 function unmask(buf, mask) {
   const n = buf.length, m32 = mask.readUInt32LE(0);
@@ -124,7 +108,7 @@ function uncorkConn(c) { c.corked = false; try { c.socket.uncork(); } catch (e) 
 class Conn {
   constructor(socket) {
     this.socket = socket; this.buf = Buffer.alloc(0); this.pend = []; this.pendLen = 0; this.frag = []; this.fragLen = 0; this.need = 0;
-    this.maxLen = MAX_MSG; this.extraAllow = 0; this.open = true; this.onmessage = null; this.onclose = null; this.lastSeen = Date.now();
+    this.open = true; this.onmessage = null; this.onclose = null; this.lastSeen = Date.now();
     socket.on('data', d => this._data(d));
     socket.on('close', () => this._closed());
     socket.on('error', () => { try { socket.destroy(); } catch (e) {} this._closed(); });
@@ -148,10 +132,10 @@ class Conn {
       let len = b[1] & 0x7f, off = 2;
       if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); off = 4; }
       else if (len === 127) { if (b.length < 10) return; len = Number(b.readBigUInt64BE(2)); off = 10; }
-      if (len > this.maxLen || !masked) return this.close(1009);
+      if (len > MAX_MSG || !masked) return this.close(1009);
       if (b.length < off + 4 + len) { this.need = off + 4 + len - b.length; return; }
       const mask = b.subarray(off, off + 4);
-      const payload = b.subarray(off + 4, off + 4 + len);   // unmasked in place: we own this memory, no copy needed
+      const payload = Buffer.from(b.subarray(off + 4, off + 4 + len));
       unmask(payload, mask);
       this.buf = b.subarray(off + 4 + len);
       if (op === 0x8) return this.close(1000);
@@ -171,20 +155,13 @@ class Conn {
   /** Write an already-encoded frame. A client that has stopped reading is dropped instead of buffering without limit. */
   sendFrame(frame) {
     if (!this.open) return;
-    if (this.socket.writableLength > HARD_BACKLOG + this.extraAllow) { console.log('dropping a client that stopped reading (' + (this.socket.writableLength >> 20) + ' MB queued)'); return this.terminate(); }
+    if (this.socket.writableLength > HARD_BACKLOG) { console.log('dropping a client that stopped reading (' + (this.socket.writableLength >> 20) + ' MB queued)'); return this.terminate(); }
     // Coalesce: every frame for this player in the same event-loop turn goes out in ONE write (one syscall, far fewer TCP packets)
     // and is flushed before the next turn, so nothing waits for a timer.
     if (!this.corked) { this.corked = true; this.socket.cork(); process.nextTick(uncorkConn, this); }
     try { this.socket.write(frame); } catch (e) {}
   }
   send(str) { this.sendFrame(textFrame(str)); }
-  /** One text frame made of several pieces; the pieces (e.g. a cached map Buffer) are written as-is, never copied. */
-  sendParts(parts) {
-    if (!this.open) return;
-    let n = 0; for (const p of parts) n += p.length;
-    if (!this.corked) { this.corked = true; this.socket.cork(); process.nextTick(uncorkConn, this); }
-    try { this.socket.write(frameHeader(0x1, n)); for (const p of parts) this.socket.write(p); } catch (e) {}
-  }
   get backlog() { return this.socket.writableLength || 0; }
   ping() { this.sendFrame(encodeFrame(0x9, Buffer.alloc(0))); }
   terminate() { try { this.socket.destroy(); } catch (e) {} this._closed(); }   // drop a dead connection right away
@@ -215,7 +192,7 @@ const clean = (s, n, d) => (String(s == null ? '' : s).replace(/[^\w .\-]/g, '')
 
 function getRoom(name) {
   let r = rooms.get(name);
-  if (!r) { r = {name, players: new Map(), map: null, mapBuf: NULL_BUF, over: false, timer: null, hostId: null, dirty: false}; rooms.set(name, r); }
+  if (!r) { r = {name, players: new Map(), map: null, mapJson: 'null', over: false, timer: null, hostId: null}; rooms.set(name, r); }
   return r;
 }
 /** Send one message to everyone in the room (except one player). Encoded once for all receivers. */
@@ -245,15 +222,7 @@ function resetRoom(room) {
 
 function onConnection(conn) {
   let me = null, room = null;
-  let tokens = RATE_BURST, tokAt = Date.now(), strikes = 0;
-  const joinTimer = setTimeout(() => { if (!me) conn.terminate(); }, JOIN_TIMEOUT_MS);
   conn.onmessage = raw => {
-    if (me) {   // rate limit (token bucket). The join message itself is exempt.
-      const t = Date.now();
-      tokens = Math.min(RATE_BURST, tokens + (t - tokAt) * RATE_PER_SEC / 1000); tokAt = t;
-      if (tokens < 1) { if (++strikes > RATE_STRIKES) { console.log(`[${room.name}] ${me.name} dropped: flooding`); conn.terminate(); } return; }
-      tokens--;
-    }
     // Anything but a join (which may carry a custom map) has a hard size limit: reject it BEFORE spending time parsing it.
     if (raw.length > MAX_NET && !(me === null && raw.startsWith('{"t":"join"'))) return;
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
@@ -265,14 +234,12 @@ function onConnection(conn) {
       const rname = clean(m.room, 20, 'lobby').toLowerCase();
       room = getRoom(rname);
       if (room.players.size >= MAX_PLAYERS) { conn.send(JSON.stringify({t: 'full'})); return conn.close(1000); }
-      if (room.players.size === 0 && m.map && Array.isArray(m.map.assets)) { room.map = m.map; room.mapBuf = Buffer.from(JSON.stringify(m.map)); }   // first player picks the map (serialized once, reused for every join)
+      if (room.players.size === 0 && m.map && Array.isArray(m.map.assets)) { room.map = m.map; room.mapJson = JSON.stringify(m.map); }   // first player picks the map (serialized once, reused for every join)
       if (room.players.size === 0) { room.over = false; }
       me = {id: nextId++, conn, name: clean(m.name, 16, 'Player'), color: freeColor(room), tint: rgb(m.tint), tracer: rgb(m.tracer),
             x: 0, y: 0, z: 0, yaw: 0, pitch: 0, g: true, hp: 100, alive: true, kills: 0, deaths: 0,
             protectUntil: now + PROTECT_MS, lastHit: 0, deadAt: 0, fromTail: ''};
       me.fromTail = ',"from":"' + me.id + '"}';
-      me.rate = new Map(); me.rateAt = now;
-      clearTimeout(joinTimer); conn.maxLen = MAX_NET; conn.extraAllow = room.mapBuf.length;   // joined: small frames only; allow the map download to be slow
       // make names unique
       const names = new Set();
       for (const p of room.players.values()) names.add(p.name);
@@ -280,12 +247,11 @@ function onConnection(conn) {
       const others = [...room.players.values()].map(pubInfo);
       room.players.set(me.id, me);
       if (room.hostId === null || !room.players.has(room.hostId)) room.hostId = me.id;   // first player is the room "host"
-      const pre = Buffer.from('{"t":"welcome","id":' + me.id + ',"name":' + JSON.stringify(me.name) + ',"color":' + me.color +
-        ',"room":' + JSON.stringify(room.name) + ',"map":');
-      const post = Buffer.from(',"goal":' + GOAL + ',"players":' + JSON.stringify(others) + ',"over":' + room.over + ',"host":' + (room.hostId === me.id) + '}');
-      conn.sendParts([pre, room.mapBuf, post]);
-      room.dirty = true;
-      console.log(`[${room.name}] welcome sent to ${me.name}: ${((pre.length + room.mapBuf.length + post.length) / 1024).toFixed(0)} KB${room.map ? ' (includes the custom map)' : ''}`);
+      const welcome = '{"t":"welcome","id":' + me.id + ',"name":' + JSON.stringify(me.name) + ',"color":' + me.color +
+        ',"room":' + JSON.stringify(room.name) + ',"map":' + room.mapJson + ',"goal":' + GOAL +
+        ',"players":' + JSON.stringify(others) + ',"over":' + room.over + ',"host":' + (room.hostId === me.id) + '}';
+      conn.send(welcome);
+      console.log(`[${room.name}] welcome sent to ${me.name}: ${(welcome.length / 1024).toFixed(0)} KB${room.map ? ' (includes the custom map)' : ''}`);
       bcast(room, {t: 'join', p: pubInfo(me)}, me);
       console.log(`[${room.name}] ${me.name} joined (${room.players.size})`);
       return;
@@ -303,13 +269,7 @@ function onConnection(conn) {
         const v = room.players.get(Number(m.to));
         if (v && v !== me && v.conn.open) v.conn.send(out);
       } else {
-        let vol = VOLATILE.has(m.d.t) || VOLATILE.has(m.d.type);
-        if (!vol) {   // learn which packet types are high-frequency: >6/s from this client => droppable when a receiver lags
-          const k = String(m.d.t || m.d.type || '').slice(0, 24);
-          if (now - me.rateAt > 1000) { me.rate.clear(); me.rateAt = now; }
-          const c = (me.rate.get(k) || 0) + 1; me.rate.set(k, c);
-          if (c > AUTO_VOLATILE_PER_SEC) vol = true;
-        }
+        const vol = VOLATILE.has(m.d.t) || VOLATILE.has(m.d.type);
         let frame = null;
         for (const p of room.players.values()) {
           if (p === me || !p.conn.open) continue;
@@ -324,7 +284,6 @@ function onConnection(conn) {
       if (!me.alive) return;
       me.hasPos = true;
       me.x = num(m.x); me.y = num(m.y); me.z = num(m.z); me.yaw = num(m.yaw); me.pitch = num(m.pitch); me.g = !!m.g;
-      room.dirty = true;
     } else if (m.t === 'shot') {
       if (!me.alive || room.over) return;
       bcast(room, {t: 'shot', id: me.id, ex: num(m.ex), ey: num(m.ey), ez: num(m.ez)}, me);
@@ -336,7 +295,7 @@ function onConnection(conn) {
       const head = !!m.head;
       v.hp -= head ? DMG_HEAD : DMG_BODY;
       if (v.hp > 0) { if (v.conn.open) v.conn.send(JSON.stringify({t: 'hp', hp: v.hp, by: me.name})); return; }
-      v.hp = 0; v.alive = false; v.deadAt = now; v.deaths++; me.kills++; room.dirty = true;
+      v.hp = 0; v.alive = false; v.deadAt = now; v.deaths++; me.kills++;
       bcast(room, {t: 'kill', killer: me.id, victim: v.id, head, killerName: me.name, victimName: v.name,
                    kills: me.kills, deaths: v.deaths});
       if (me.kills >= GOAL) {
@@ -348,7 +307,7 @@ function onConnection(conn) {
     } else if (m.t === 'respawn') {
       if (me.alive || now - me.deadAt < MIN_DEAD_MS - 200) return;
       me.alive = true; me.hp = 100; me.protectUntil = now + PROTECT_MS;
-      me.x = num(m.x); me.y = num(m.y); me.z = num(m.z); room.dirty = true;
+      me.x = num(m.x); me.y = num(m.y); me.z = num(m.z);
       conn.send(JSON.stringify({t: 'hp', hp: 100}));
       bcast(room, {t: 'respawn', id: me.id, x: me.x, y: me.y, z: me.z});
     } else if (m.t === 'heal') {
@@ -358,10 +317,8 @@ function onConnection(conn) {
     }
   };
   conn.onclose = () => {
-    clearTimeout(joinTimer);
     if (!me || !room) return;
-    clearTimeout(joinTimer);
-    room.players.delete(me.id); room.dirty = true;
+    room.players.delete(me.id);
     bcast(room, {t: 'leave', id: me.id, name: me.name});
     if (room.hostId === me.id) {   // host migration: oldest remaining player takes over
       const next = room.players.values().next().value;
@@ -378,18 +335,13 @@ function onConnection(conn) {
 const r2 = v => Math.round(v * 100) / 100, r3 = v => Math.round(v * 1000) / 1000;
 setInterval(() => {
   for (const room of rooms.values()) {
-    if (room.players.size < 2 || !room.dirty) continue;   // nothing moved since the last snapshot: send nothing
-    room.dirty = false;
+    if (room.players.size < 2) continue;
     let body = '';
     for (const p of room.players.values()) if (p.alive && p.hasPos)
       body += (body ? ',' : '') + '[' + p.id + ',' + r2(p.x) + ',' + r2(p.y) + ',' + r2(p.z) + ',' + r3(p.yaw) + ',' + r3(p.pitch) + ',' + (p.g ? 1 : 0) + ']';
     if (!body) continue;
     const frame = textFrame('{"t":"snap","ts":' + Date.now() + ',"p":[' + body + ']}');   // ts lets the client interpolate on server time
-    for (const p of room.players.values()) {
-      if (!p.conn.open) continue;
-      if (p.conn.backlog <= BACKLOG) p.conn.sendFrame(frame);   // never queue stale snaps
-      else room.dirty = true;                                  // this client missed one: send again next tick even if nobody moves
-    }
+    for (const p of room.players.values()) if (p.conn.open && p.conn.backlog <= BACKLOG) p.conn.sendFrame(frame);   // never queue stale snaps
   }
 }, TICK_MS);
 /* Keep-alive: ping every 15 s; a client that has been silent for 45 s (school Wi-Fi roaming, filter dropping the link, laptop lid shut)
@@ -403,15 +355,6 @@ setInterval(() => {
       else p.conn.sendFrame(PING_FRAME);
     }
 }, 15000);
-
-/* Diagnostics: if the server's own event loop stalls, this tells you (and how long). Lag with no [lag] lines = network/host, not code. */
-let lastLoop = Date.now();
-setInterval(() => {
-  const now = Date.now(), late = now - lastLoop - 1000; lastLoop = now;
-  if (late > 100) console.log('[lag] event loop stalled for ' + late + ' ms');
-}, 1000).unref();
-process.on('uncaughtException', e => console.log('uncaught: ' + (e && e.stack || e)));   // one bad packet must not restart the server for everybody
-process.on('unhandledRejection', e => console.log('unhandled: ' + (e && e.stack || e)));
 
 server.listen(PORT, () => {
   console.log(`EDP Arena FPS server on http://localhost:${PORT}`);
